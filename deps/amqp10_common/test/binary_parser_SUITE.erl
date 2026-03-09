@@ -21,7 +21,12 @@ all_tests() ->
     [
      roundtrip,
      array_with_extra_input,
-     unsupported_type
+     unsupported_type,
+     peek_value_size_fixed,
+     peek_value_size_variable,
+     peek_described_section,
+     peek_non_described_throws,
+     peek_total_size_matches_parse
     ].
 
 groups() ->
@@ -85,3 +90,68 @@ unsupported_type(_Config) ->
     Bin = <<UnsupportedType, "hey">>,
     Expected = {primitive_type_unsupported, UnsupportedType, {position, 0}},
     ?assertThrow(Expected, amqp10_binary_parser:parse_many(Bin, [])).
+
+%%%===================================================================
+%%% peek_value_size/1 and peek/1
+%%%===================================================================
+
+peek_value_size_fixed(_Config) ->
+    %% 1-byte primitives (type code only)
+    ?assertEqual(1, amqp10_binary_parser:peek_value_size(<<16#40, 0>>)),
+    ?assertEqual(1, amqp10_binary_parser:peek_value_size(<<16#41, 0>>)),
+    ?assertEqual(1, amqp10_binary_parser:peek_value_size(<<16#45, 0>>)),
+    %% 2-byte (type + 1 byte)
+    ?assertEqual(2, amqp10_binary_parser:peek_value_size(<<16#50, 42>>)),
+    ?assertEqual(2, amqp10_binary_parser:peek_value_size(<<16#53, 16#75>>)),
+    %% 3-byte (type + 2 bytes)
+    ?assertEqual(3, amqp10_binary_parser:peek_value_size(<<16#60, 0, 1>>)),
+    %% 5-byte (type + 4 bytes)
+    ?assertEqual(5, amqp10_binary_parser:peek_value_size(<<16#70, 0, 0, 0, 0>>)),
+    %% 9-byte (type + 8 bytes)
+    ?assertEqual(9, amqp10_binary_parser:peek_value_size(<<16#80, 0:64>>)),
+    %% 17-byte (uuid)
+    ?assertEqual(17, amqp10_binary_parser:peek_value_size(<<16#98, 0:128>>)).
+
+peek_value_size_variable(_Config) ->
+    %% Binary: 0xa0 + size (1 byte) + payload -> 2 + S
+    ?assertEqual(5, amqp10_binary_parser:peek_value_size(<<16#a0, 3, "foo">>)),
+    %% UTF8: 0xa1 + size + payload
+    ?assertEqual(6, amqp10_binary_parser:peek_value_size(<<16#a1, 4, "test">>)),
+    %% Symbol (CODE_SYM_8 = 0xa3)
+    ?assertEqual(7, amqp10_binary_parser:peek_value_size(<<16#a3, 5, "hello">>)),
+    %% List: 0xc0 + size byte -> 2 + Size
+    ?assertEqual(4, amqp10_binary_parser:peek_value_size(<<16#c0, 2, 0, 16#40>>)).
+
+peek_described_section(_Config) ->
+    %% v1_0.data: described {ulong, 0x75}, value {binary, <<"x">>}
+    %% Descriptor: 0, 0x53, 0x75 (3 bytes). Value: 0xa0, 1, "x" (3 bytes). Total 6.
+    DataSection = {described, {ulong, 16#75}, {binary, <<"x">>}},
+    Bin = iolist_to_binary(amqp10_binary_generator:generate(DataSection)),
+    ?assertEqual({'v1_0.data', 6}, amqp10_binary_parser:peek(Bin)),
+    %% v1_0.properties (symbol descriptor) with empty list value
+    PropsSection = {described, {symbol, <<"amqp:properties:list">>}, {list, []}},
+    BinProps = iolist_to_binary(amqp10_binary_generator:generate(PropsSection)),
+    ?assertEqual({'v1_0.properties', byte_size(BinProps)}, amqp10_binary_parser:peek(BinProps)).
+
+peek_non_described_throws(_Config) ->
+    %% First byte must be ?DESCRIBED (0); any other type throws
+    ?assertThrow({not_described_type, 16#40}, amqp10_binary_parser:peek(<<16#40>>)),
+    ?assertThrow({not_described_type, 16#41}, amqp10_binary_parser:peek(<<16#41, 0>>)).
+
+peek_total_size_matches_parse(_Config) ->
+    %% For any described type, peek total size must equal bytes consumed by parse
+    Sections = [
+        {described, {ulong, 16#75}, {binary, <<>>}},
+        {described, {ulong, 16#75}, {binary, <<"payload">>}},
+        {described, {symbol, <<"amqp:data:binary">>}, {binary, <<"x">>}},
+        {described, {symbol, <<"URL">>}, {utf8, <<"http://example.org">>}}
+    ],
+    lists:foreach(
+      fun(Term) ->
+              Bin = iolist_to_binary(amqp10_binary_generator:generate(Term)),
+              {_Descriptor, TotalSize} = amqp10_binary_parser:peek(Bin),
+              {_Parsed, BytesParsed} = amqp10_binary_parser:parse(Bin),
+              ?assertEqual(BytesParsed, TotalSize,
+                          "peek total size must match parse bytes consumed")
+      end,
+      Sections).
